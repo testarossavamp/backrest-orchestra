@@ -24,8 +24,9 @@ import (
 var web embed.FS
 
 type Portal struct {
-	Store *store.Store
-	Auth  *Auth
+	Store   *store.Store
+	Auth    *Auth
+	Secrets *SecretBox
 }
 
 func Token() string {
@@ -75,7 +76,7 @@ func (p *Portal) Handler() http.Handler {
 		w.Write([]byte("ok\n"))
 	})
 	m.HandleFunc("POST /api/v1/agent/register", p.register)
-	for _, route := range []string{"heartbeat", "desired", "report", "operations"} {
+	for _, route := range []string{"heartbeat", "desired", "report", "operations", "secrets"} {
 		m.HandleFunc("/api/v1/agent/"+route, p.machine)
 	}
 	m.HandleFunc("/api/v1/", p.user)
@@ -159,6 +160,15 @@ func (p *Portal) machine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	route := strings.TrimPrefix(r.URL.Path, "/api/v1/agent/")
+	if route == "secrets" && r.Method == "GET" {
+		values, err := p.machineSecrets(&state, id)
+		if err != nil {
+			fail(w, 503, err)
+			return
+		}
+		jsonOut(w, 200, values)
+		return
+	}
 	if route == "desired" && r.Method == "GET" {
 		revs := state.Revisions[id]
 		if len(revs) == 0 {
@@ -471,9 +481,20 @@ func (p *Portal) user(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 	case "profiles":
-		var in model.S3Profile
+		var in struct {
+			model.S3Profile
+			AccessKey string `json:"access_key"`
+			SecretKey string `json:"secret_key"`
+		}
 		if e = decode(w, r, &in); e == nil {
-			e = in.Validate()
+			copy := in.S3Profile
+			if in.AccessKey != "" {
+				copy.AccessKeyRef = "file:/input"
+			}
+			if in.SecretKey != "" {
+				copy.SecretKeyRef = "file:/input"
+			}
+			e = copy.Validate()
 		}
 		if e != nil {
 			fail(w, 400, e)
@@ -484,13 +505,30 @@ func (p *Portal) user(w http.ResponseWriter, r *http.Request) {
 			if _, ok := s.Profiles[in.ID]; ok {
 				return errors.New("profiles are immutable; create a new ID for URI/credential changes")
 			}
-			s.Profiles[in.ID] = in
+			profile := in.S3Profile
+			var err error
+			profile.AccessKeyRef, err = p.credential(s, in.AccessKey, in.AccessKeyRef)
+			if err != nil {
+				return err
+			}
+			profile.SecretKeyRef, err = p.credential(s, in.SecretKey, in.SecretKeyRef)
+			if err != nil {
+				return err
+			}
+			s.Profiles[in.ID] = profile
 			return nil
 		}
 	case "repositories":
-		var in model.Repository
+		var in struct {
+			model.Repository
+			Password string `json:"password"`
+		}
 		if e = decode(w, r, &in); e == nil {
-			e = in.Validate()
+			copy := in.Repository
+			if in.Password != "" {
+				copy.PasswordRef = "file:/input"
+			}
+			e = copy.Validate()
 		}
 		if e != nil {
 			fail(w, 400, e)
@@ -514,7 +552,13 @@ func (p *Portal) user(w http.ResponseWriter, r *http.Request) {
 					return errors.New("repository prefixes must not overlap")
 				}
 			}
-			s.Repositories[in.ID] = in
+			repo := in.Repository
+			var err error
+			repo.PasswordRef, err = p.credential(s, in.Password, in.PasswordRef)
+			if err != nil {
+				return err
+			}
+			s.Repositories[in.ID] = repo
 			return nil
 		}
 	case "plans":

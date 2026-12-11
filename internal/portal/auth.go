@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/oauth2"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,6 +25,12 @@ type Identity struct {
 }
 type Auth struct {
 	Dev                                        bool
+	Local                                      bool
+	Username                                   string
+	PasswordHash                               []byte
+	loginMu                                    sync.Mutex
+	loginWindow                                time.Time
+	loginAttempts                              int
 	Origin, ClientID, EditorGroup, ViewerGroup string
 	Key                                        []byte
 	OAuth                                      oauth2.Config
@@ -78,7 +86,7 @@ func (a *Auth) open(raw string, v any) error {
 	return json.Unmarshal(b, v)
 }
 func (a *Auth) cookie(w http.ResponseWriter, name, value string, max int) {
-	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: "/", Secure: !a.Dev, HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: max})
+	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: "/", Secure: strings.HasPrefix(a.Origin, "https://"), HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: max})
 }
 func (a *Auth) Identity(r *http.Request) (Identity, error) {
 	if a.Dev {
@@ -108,9 +116,25 @@ type loginState struct {
 }
 
 func (a *Auth) Routes(m *http.ServeMux) {
+	m.HandleFunc("GET /auth/config", func(w http.ResponseWriter, r *http.Request) {
+		mode := "oidc"
+		if a.Local {
+			mode = "local"
+		}
+		if a.Dev {
+			mode = "dev"
+		}
+		jsonOut(w, 200, map[string]string{"mode": mode})
+	})
+	m.HandleFunc("POST /auth/login", a.localLogin)
+
 	m.HandleFunc("GET /auth/login", func(w http.ResponseWriter, r *http.Request) {
 		if a.Dev {
 			http.Redirect(w, r, "/", 302)
+			return
+		}
+		if a.Local {
+			http.Redirect(w, r, "/login.html", 302)
 			return
 		}
 		state := loginState{State: Token(), Nonce: Token(), Verifier: oauth2.GenerateVerifier(), Expires: time.Now().Add(10 * time.Minute).Unix()}
@@ -120,6 +144,10 @@ func (a *Auth) Routes(m *http.ServeMux) {
 	m.HandleFunc("GET /auth/callback", func(w http.ResponseWriter, r *http.Request) {
 		if a.Dev {
 			http.Redirect(w, r, "/", 302)
+			return
+		}
+		if a.Local {
+			fail(w, 404, errors.New("OIDC disabled"))
 			return
 		}
 		c, e := r.Cookie("orchestra_login")
@@ -176,4 +204,75 @@ func (a *Auth) Routes(m *http.ServeMux) {
 		a.cookie(w, "orchestra_session", "", -1)
 		jsonOut(w, 200, map[string]bool{"ok": true})
 	})
+}
+
+// NewLocalAuth retains the same signed-session and CSRF protocol as OIDC.
+func NewLocalAuth(origin, key, username, password, passwordHash string) (*Auth, error) {
+	u, e := url.Parse(origin)
+	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return nil, errors.New("PUBLIC_URL must be an origin")
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1")) {
+		return nil, errors.New("PUBLIC_URL requires HTTPS except loopback HTTP")
+	}
+	if len(key) < 32 || username == "" {
+		return nil, errors.New("SESSION_KEY (>=32 characters) and ADMIN_USERNAME required")
+	}
+	if password != "" && passwordHash != "" {
+		return nil, errors.New("set only ADMIN_PASSWORD or ADMIN_PASSWORD_HASH")
+	}
+	hash := []byte(passwordHash)
+	if passwordHash != "" {
+		if _, e = bcrypt.Cost(hash); e != nil {
+			return nil, errors.New("invalid ADMIN_PASSWORD_HASH")
+		}
+	} else {
+		if len(password) < 12 || len(password) > 72 {
+			return nil, errors.New("ADMIN_PASSWORD must contain 12..72 bytes")
+		}
+		hash, e = bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+		if e != nil {
+			return nil, e
+		}
+	}
+	return &Auth{Local: true, Origin: strings.TrimRight(origin, "/"), Key: []byte(key), Username: username, PasswordHash: hash}, nil
+}
+func (a *Auth) localLogin(w http.ResponseWriter, r *http.Request) {
+	if !a.Local {
+		fail(w, 404, errors.New("local login disabled"))
+		return
+	}
+	if r.Header.Get("Origin") != a.Origin {
+		fail(w, 403, errors.New("invalid login origin"))
+		return
+	}
+	a.loginMu.Lock()
+	if time.Since(a.loginWindow) >= time.Minute {
+		a.loginWindow = time.Now()
+		a.loginAttempts = 0
+	}
+	a.loginAttempts++
+	limited := a.loginAttempts > 20
+	a.loginMu.Unlock()
+	if limited {
+		w.Header().Set("Retry-After", "60")
+		fail(w, 429, errors.New("too many login attempts; retry in a minute"))
+		return
+	}
+	var in struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if e := decode(w, r, &in); e != nil || len(in.Password) > 72 || len(in.Username) > 200 {
+		fail(w, 400, errors.New("invalid login request"))
+		return
+	}
+	passwordOK := bcrypt.CompareHashAndPassword(a.PasswordHash, []byte(in.Password)) == nil
+	if !equal(in.Username, a.Username) || !passwordOK {
+		fail(w, 401, errors.New("invalid username or password"))
+		return
+	}
+	identity := Identity{Subject: a.Username, Editor: true, CSRF: Token(), Expires: time.Now().Add(time.Hour).Unix()}
+	a.cookie(w, "orchestra_session", a.seal(identity), 3600)
+	jsonOut(w, 200, map[string]bool{"ok": true})
 }

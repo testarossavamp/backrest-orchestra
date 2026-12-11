@@ -20,3 +20,9 @@
 Не проверялись: реальный Backrest binary/API, S3 backup/restore, Authentik integration, Kubernetes deployment, Ansible installation, external config/reload/rollback. Manifest Kubernetes подготовлен, но в кластер не применялся. Последние 1000 операций Backrest не обеспечивают полную историю при длительных перерывах.
 
 Временный контейнер PostgreSQL остановлен. Локальный dev-портал оставлен на 127.0.0.1:8080.
+
+## Локальная авторизация и текстовые credentials — 2026-12-11
+
+Добавлены и пройдены тесты: local login (верный/неверный пароль), проверка Origin, signed cookie, expiry, logout, rate limit, полный доступ к API через local session и CSRF. Проверены bcrypt plaintext/hash настройки. Для credentials проверены отсутствие plaintext в JSONB/state/UI/desired revisions, выдача только назначенному агенту, прекращение доступа после снятия назначения, невозможность подмены ciphertext и неверного master key.
+
+`go test -race ./...`, `go vet ./...`, JavaScript syntax, Compose config и native/Linux amd64/arm64 сборки проходят. PostgreSQL integration test в этом прогоне пропущен без TEST_DATABASE_URL; новая сериализация проверена на транзакционном memory store. Реальный Authentik и Backrest apply не проверялись; apply остаётся заблокирован.

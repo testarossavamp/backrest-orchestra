@@ -95,6 +95,7 @@ type Audit struct {
 	Target string    `json:"target"`
 }
 type State struct {
+	Secrets      map[string]string       `json:"secrets,omitempty"`
 	Servers      map[string]StoredServer `json:"servers"`
 	Profiles     map[string]S3Profile    `json:"profiles"`
 	Repositories map[string]Repository   `json:"repositories"`

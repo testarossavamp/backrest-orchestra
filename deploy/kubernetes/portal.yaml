@@ -28,11 +28,9 @@ spec:
           ports: [{name: http, containerPort: 8080}]
           env:
             - {name: LISTEN_ADDR, value: '0.0.0.0:8080'}
-            - {name: PUBLIC_URL, value: 'https://backups.example.net'}
-            - {name: OIDC_ISSUER, value: 'https://auth.example.net/application/o/backrest/'}
-            - {name: OIDC_CLIENT_ID, value: backrest-orchestra}
-            - {name: OIDC_EDITOR_GROUP, value: backrest-editors}
-            - {name: OIDC_VIEWER_GROUP, value: backrest-viewers}
+            - {name: PUBLIC_URL, value: 'https://backup.dev.devops-sandbox.dpkapp.ru'}
+            - {name: AUTH_MODE, value: local}
+            - {name: ADMIN_USERNAME, value: admin}
           envFrom:
             - secretRef: {name: orchestra-portal}
           readinessProbe:
@@ -66,7 +64,7 @@ metadata:
 spec:
   ingressClassName: haproxy-internal
   tls:
-    - hosts: [backups.example.net]
+    - hosts: [backup.dev.devops-sandbox.dpkapp.ru]
       secretName: orchestra-tls
   rules:
     - host: backup.dev.devops-sandbox.dpkapp.ru

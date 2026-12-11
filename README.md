@@ -1,6 +1,6 @@
 # Backrest Orchestra
 
-Централизованный портал и pull-агент для Linux-серверов с Backrest. Go, PostgreSQL, Authentik OIDC; UI встроен в бинарь портала.
+Централизованный портал и pull-агент для Linux-серверов с Backrest. Go, PostgreSQL, локальный вход или Authentik OIDC; UI встроен в бинарь портала.
 
 **Статус: первая рабочая итерация, не полный MVP из брифа.** На опубликованном Backrest `v1.14.1` отсутствуют external config, CLI validation и SIGHUP reload. Агент читает операции этого релиза и блокирует применение desired state. Внутренний конфиг Backrest не изменяется. Матрица и источники: [docs/compatibility.md](docs/compatibility.md).
 
@@ -8,8 +8,8 @@
 
 - Каталог серверов, метаданные, ручное создание и регистрация из bootstrap.
 - Одноразовый токен на external_id с TTL 15 минут. Агент сохраняет собственный случайный credential **до** регистрации, поэтому потеря ответа не ломает повторный запрос. Хранятся только хеши credentials; доступ можно отозвать.
-- Authentik OIDC: code flow, PKCE, state/nonce, проверка JWT, группы viewer/editor. Подписанная HttpOnly/Secure cookie, CSRF и проверка Origin.
-- Профили S3, отдельные репозитории серверов, запрет пересекающихся prefix. Ссылки на заранее доставленные файлы секретов; значения через портал не проходят.
+- Локальный вход по умолчанию: `ADMIN_USERNAME` и `ADMIN_PASSWORD` (либо bcrypt `ADMIN_PASSWORD_HASH`). OIDC включается явно через `AUTH_MODE=oidc`: code flow, PKCE, state/nonce, проверка JWT, группы viewer/editor. Подписанная HttpOnly/Secure cookie, CSRF и проверка Origin.
+- Профили S3, отдельные репозитории серверов, запрет пересекающихся prefix. Текстовые Access key, Secret key и пароль restic через UI/API. Значения шифруются AES-256-GCM отдельным ключом `CREDENTIALS_KEY`; UI, ревизии и аудит содержат только ссылки. Старые `file:/...` ссылки поддерживаются через API.
 - Планы: пути, исключения, cron, timezone, keep-last, допуск свежести. Уменьшение retention требует явного подтверждения. Изменение URI требует новых ID профиля/репозитория/плана.
 - Назначения, снимки desired state, ревизии и отчёты агента, аудит.
 - Независимые статусы агента, API Backrest, конфигурации, результата операции и свежести успешного backup. Dry run не считается успешной резервной копией.
@@ -24,7 +24,7 @@ Go 1.25+:
 make dev
 ```
 
-Открыть http://127.0.0.1:8080. Этот режим без авторизации, хранит данные в памяти и разрешён только на loopback. Для сохранения данных задать `DATABASE_URL`, оставаясь в dev-режиме.
+Открыть http://127.0.0.1:8080. Этот режим без авторизации, хранит данные в памяти и разрешён только на loopback. Для сохранения данных задать `DATABASE_URL` и стабильный `CREDENTIALS_KEY`, оставаясь в dev-режиме.
 
 ```sh
 make test
@@ -32,7 +32,33 @@ make build
 make linux
 ```
 
-## PostgreSQL и Authentik
+## Локальный вход — по умолчанию
+
+`AUTH_MODE=local` используется, если переменная не задана. Пароля по умолчанию нет.
+
+1. Скопировать `.env.example` в `.env`.
+2. Задать `POSTGRES_PASSWORD`, `ADMIN_USERNAME` (по умолчанию `admin`), `ADMIN_PASSWORD` (12–72 байта).
+3. Сгенерировать независимо два ключа и сохранить в `.env`:
+
+```sh
+openssl rand -hex 32     # SESSION_KEY
+openssl rand -base64 32  # CREDENTIALS_KEY
+```
+
+4. Запустить `docker compose up -d --build` и открыть `http://127.0.0.1:8080`. Для удалённого доступа настроить HTTPS reverse proxy и соответствующий `PUBLIC_URL`.
+
+Вместо `ADMIN_PASSWORD` можно задать `ADMIN_PASSWORD_HASH` (bcrypt); не задавать оба. В `.env` bcrypt-хеш заключать в одинарные кавычки, чтобы сохранить `$`. Пароль из окружения хешируется bcrypt при старте. Сессия действует час, выход удаляет cookie; `SESSION_KEY` можно сменить для отзыва всех сессий. Ограничение входа — 20 попыток в минуту на процесс.
+
+В Kubernetes Secret `orchestra-portal` теперь нужны `DATABASE_URL`, `SESSION_KEY`, `CREDENTIALS_KEY`, `ADMIN_PASSWORD` **либо** `ADMIN_PASSWORD_HASH`. В Deployment `AUTH_MODE=local`, OIDC-сервер не требуется.
+
+`CREDENTIALS_KEY` — стабильный base64-ключ ровно 32 байта. Его нужно резервировать отдельно от PostgreSQL и использовать одинаковым на всех репликах. Замена/потеря ключа делает прежние credentials нечитаемыми; автоматическая ротация пока не реализована. Для существующей БД миграция выполняется при первой записи текстового credential; старые file references продолжают работать.
+
+В UI вводите **значения** ключей в Access key / Secret key и пароль шифрования в «Пароль шифрования restic». После сохранения поля очищаются, значения через UI не возвращаются. При создании нового профиля/репозитория укажите новый ID; записи остаются неизменяемыми.
+
+## PostgreSQL и Authentik — опционально
+
+Для OIDC установить `AUTH_MODE=oidc`; локальный вход в этом режиме отключён.
+
 
 1. Создать confidential OAuth2/OIDC provider в Authentik. Redirect URI: `https://backups.example.net/auth/callback`.
 2. Добавить scope mapping `groups`, чтобы ID token содержал массив `groups`.
@@ -40,9 +66,9 @@ make linux
 4. Скопировать `.env.example` в `.env`, заполнить адреса и секреты. `SESSION_KEY`: минимум 32 случайных символа. Секрет PostgreSQL в Compose должен быть URL-safe.
 5. Запустить `docker compose up -d --build`. Перед порталом нужен HTTPS reverse proxy, соответствующий `PUBLIC_URL`.
 
-В production обязательны `DATABASE_URL`, `PUBLIC_URL` с HTTPS, OIDC-параметры и `SESSION_KEY`. Portal `LISTEN_ADDR` по умолчанию `127.0.0.1:8080`, в контейнере `0.0.0.0:8080`.
+В production обязательны `DATABASE_URL`, `PUBLIC_URL` с HTTPS, `SESSION_KEY`, `CREDENTIALS_KEY` и параметры выбранного режима авторизации. Loopback HTTP допускается для локального входа. Portal `LISTEN_ADDR` по умолчанию `127.0.0.1:8080`, в контейнере `0.0.0.0:8080`.
 
-Kubernetes: настроить image, OIDC, host/TLS в `deploy/kubernetes/portal.yaml`. Создать Secret `orchestra-portal` с `DATABASE_URL`, `OIDC_CLIENT_SECRET`, `SESSION_KEY` через существующий secret manager. PostgreSQL внешний; передавать DSN с `sslmode=verify-full` и доверенными CA по правилам pgx. Манифест автоматически не применяется.
+Kubernetes: настроить image, выбранную авторизацию, host/TLS в `deploy/kubernetes/portal.yaml`. Создать Secret `orchestra-portal` с `DATABASE_URL`, `SESSION_KEY`, `CREDENTIALS_KEY` и credentials выбранного режима авторизации через существующий secret manager. PostgreSQL внешний; передавать DSN с `sslmode=verify-full` и доверенными CA по правилам pgx. Манифест автоматически не применяется.
 
 ## Агент
 
@@ -79,6 +105,7 @@ Kubernetes: настроить image, OIDC, host/TLS в `deploy/kubernetes/porta
 | Method | Route | Назначение |
 | --- | --- | --- |
 | POST | `/api/v1/agent/register` | Bootstrap credential в Authorization; body external_id/name/credential |
+| GET | `/api/v1/agent/secrets` | Расшифрованные credentials только из последней назначенной ревизии, по machine credential |
 | POST | `/api/v1/agent/heartbeat` | Версии, доступность API и ошибка сбора |
 | GET | `/api/v1/agent/desired` | Последний snapshot desired state |
 | POST | `/api/v1/agent/report` | Этап обработки ревизии, без ложного applied/observed |
@@ -93,7 +120,7 @@ Kubernetes: настроить image, OIDC, host/TLS в `deploy/kubernetes/porta
 - **Нет применения конфигурации**, validate/reload/rollback, observed state и end-to-end backup. Нужен выпущенный Backrest с нужным контрактом либо отдельное согласование смены архитектуры. Наличие реализации в main не считается поддержкой релиза.
 - Чтение операций реализовано по protobuf/API исходников `v1.14.1` и проверено fixture/integration тестами с тестовым HTTP API. Реальный бинарь Backrest и S3 backup в этой среде не тестировались.
 - Агент восстанавливает только последние 1000 операций API. Длительный разрыв связи может дать пробелы; durable spool/полная пагинация истории нужны до production.
-- Нет интеграции с конкретным secret manager. Файлы секретов должны заранее доставляться на ВМ. Их формат для будущего external-config драйвера ещё не подтверждён релизом.
+- Нет интеграции с внешним secret manager. Текстовые credentials шифруются в портале и доступны только назначенному агенту через `/api/v1/agent/secrets`. Текущий агент не запрашивает и не применяет их, пока драйвер Backrest блокирует apply. Автоматическая доставка и применение в Backrest по-прежнему не реализованы.
 - Нет Docker-драйвера для хостов, Backrest installation/upgrade роли, proxy UI, удалённого shell, hooks или удаления ресурсов через UI.
 - PostgreSQL пока хранит транзакционный JSONB snapshot с блокировкой одной строки. Подходит для прототипа небольшого парка; до большого rollout нужны нормализованные таблицы, индексы, миграции, пагинация, метрики и лимиты нагрузки. Аудит ограничен и не является независимым неизменяемым журналом.
 - Нет CI против реального Backrest и интеграционного теста с настоящим Authentik. Проверенные автоматические тесты и фактическое окружение указаны в `docs/verification.md`.

@@ -1,0 +1,4 @@
+'use strict';
+const form=document.getElementById('login-form'),notice=document.getElementById('notice');
+fetch('/auth/config').then(r=>r.json()).then(config=>{if(config.mode==='oidc'){form.hidden=true;document.getElementById('oidc-login').hidden=false}if(config.mode==='dev')location.replace('/')}).catch(()=>{notice.textContent='Не удалось получить настройки входа'});
+form.addEventListener('submit',async event=>{event.preventDefault();const button=form.querySelector('button');button.disabled=true;try{const response=await fetch('/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(form)))});if(!response.ok){const data=await response.json();throw new Error(data.error)}location.replace('/')}catch(error){notice.textContent=error.message;notice.className='error'}finally{form.elements.password.value='';button.disabled=false}});
