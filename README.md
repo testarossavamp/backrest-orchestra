@@ -1,0 +1,99 @@
+# Backrest Orchestra
+
+Централизованный портал и pull-агент для Linux-серверов с Backrest. Go, PostgreSQL, Authentik OIDC; UI встроен в бинарь портала.
+
+**Статус: первая рабочая итерация, не полный MVP из брифа.** На опубликованном Backrest `v1.14.1` отсутствуют external config, CLI validation и SIGHUP reload. Агент читает операции этого релиза и блокирует применение desired state. Внутренний конфиг Backrest не изменяется. Матрица и источники: [docs/compatibility.md](docs/compatibility.md).
+
+## Реализовано
+
+- Каталог серверов, метаданные, ручное создание и регистрация из bootstrap.
+- Одноразовый токен на external_id с TTL 15 минут. Агент сохраняет собственный случайный credential **до** регистрации, поэтому потеря ответа не ломает повторный запрос. Хранятся только хеши credentials; доступ можно отозвать.
+- Authentik OIDC: code flow, PKCE, state/nonce, проверка JWT, группы viewer/editor. Подписанная HttpOnly/Secure cookie, CSRF и проверка Origin.
+- Профили S3, отдельные репозитории серверов, запрет пересекающихся prefix. Ссылки на заранее доставленные файлы секретов; значения через портал не проходят.
+- Планы: пути, исключения, cron, timezone, keep-last, допуск свежести. Уменьшение retention требует явного подтверждения. Изменение URI требует новых ID профиля/репозитория/плана.
+- Назначения, снимки desired state, ревизии и отчёты агента, аудит.
+- Независимые статусы агента, API Backrest, конфигурации, результата операции и свежести успешного backup. Dry run не считается успешной резервной копией.
+- Polling с jitter/backoff, HTTP/CLI timeouts, локальный Basic Auth к Backrest, дополнительные CA, отказ от redirects. Входящий порт агенту не нужен.
+- Dockerfile, Compose, Kubernetes manifest, Ansible playbook и systemd unit для агента.
+
+## Локальный запуск
+
+Go 1.25+:
+
+```sh
+make dev
+```
+
+Открыть http://127.0.0.1:8080. Этот режим без авторизации, хранит данные в памяти и разрешён только на loopback. Для сохранения данных задать `DATABASE_URL`, оставаясь в dev-режиме.
+
+```sh
+make test
+make build
+make linux
+```
+
+## PostgreSQL и Authentik
+
+1. Создать confidential OAuth2/OIDC provider в Authentik. Redirect URI: `https://backups.example.net/auth/callback`.
+2. Добавить scope mapping `groups`, чтобы ID token содержал массив `groups`.
+3. Разрешить группы `backrest-viewers` / `backrest-editors`. Без одной из них доступ запрещён; editor включает чтение.
+4. Скопировать `.env.example` в `.env`, заполнить адреса и секреты. `SESSION_KEY`: минимум 32 случайных символа. Секрет PostgreSQL в Compose должен быть URL-safe.
+5. Запустить `docker compose up -d --build`. Перед порталом нужен HTTPS reverse proxy, соответствующий `PUBLIC_URL`.
+
+В production обязательны `DATABASE_URL`, `PUBLIC_URL` с HTTPS, OIDC-параметры и `SESSION_KEY`. Portal `LISTEN_ADDR` по умолчанию `127.0.0.1:8080`, в контейнере `0.0.0.0:8080`.
+
+Kubernetes: настроить image, OIDC, host/TLS в `deploy/kubernetes/portal.yaml`. Создать Secret `orchestra-portal` с `DATABASE_URL`, `OIDC_CLIENT_SECRET`, `SESSION_KEY` через существующий secret manager. PostgreSQL внешний; передавать DSN с `sslmode=verify-full` и доверенными CA по правилам pgx. Манифест автоматически не применяется.
+
+## Агент
+
+1. В UI создать запись сервера либо сразу выпустить scoped bootstrap на его external_id.
+2. Установить Linux-бинарь `bin/orchestra-agent-linux-{amd64,arm64}`.
+3. Дать пользователю `orchestra` доступ к запуску `backrest --version`, локальному API и файлу его пароля. Сам Backrest продолжает работать под своим пользователем. Портал не защищает Backrest UI.
+4. Запустить `deploy/ansible/agent.yaml`, передав per-host `orchestra_external_id`, `orchestra_portal_url`, `orchestra_bootstrap_token`. Токены хранить в Ansible Vault / secret manager. В playbook Backrest считается уже установленным: автоматическая установка/обновление Backrest в этой итерации отсутствует.
+
+Минимальный `/etc/backrest-orchestra/agent.json`:
+
+```json
+{
+  "portal_url": "https://backups.example.net",
+  "external_id": "prod-app-01",
+  "name": "app-01",
+  "state_dir": "/var/lib/backrest-orchestra",
+  "bootstrap_file": "/etc/backrest-orchestra/bootstrap-token",
+  "backrest_binary": "/usr/local/bin/backrest",
+  "backrest_url": "http://127.0.0.1:9898",
+  "backrest_username": "orchestra",
+  "backrest_password_file": "/etc/backrest-orchestra/backrest-password",
+  "poll_seconds": 45
+}
+```
+
+Не клонировать `state_dir` на другие ВМ. При переустановке отозвать credential, выпустить новый bootstrap и убрать старый identity.json. Без enrolled identity агент не должен автоматически перепривязываться после 401. Для собственного CA задать `ca_file`.
+
+Агент поддерживает только loopback HTTP URL с literal IP для локального Backrest (`127.0.0.1` / `[::1]`). Backrest API этого релиза поддерживает Basic Auth. Не отключать авторизацию публично доступного Backrest. На этом этапе systemd unit не получает root, Docker socket или права reload.
+
+## API
+
+Все machine endpoints, кроме регистрации: `Authorization: Bearer <credential>`, `X-Server-ID: <external_id>`.
+
+| Method | Route | Назначение |
+| --- | --- | --- |
+| POST | `/api/v1/agent/register` | Bootstrap credential в Authorization; body external_id/name/credential |
+| POST | `/api/v1/agent/heartbeat` | Версии, доступность API и ошибка сбора |
+| GET | `/api/v1/agent/desired` | Последний snapshot desired state |
+| POST | `/api/v1/agent/report` | Этап обработки ревизии, без ложного applied/observed |
+| POST | `/api/v1/agent/operations` | До 1000 операций, ключ server ID + operation ID |
+| GET | `/api/v1/state` | Состояние для пользователя, без machine secrets |
+| POST | `/api/v1/{servers,profiles,repositories,plans,assignments,bootstrap,revoke}` | Изменения editor, CSRF header и Origin обязательны |
+
+`/healthz` проверяет процесс, `/readyz` — PostgreSQL. Необязательные поля JSON принимаются для расширения контракта. История: 90 дней операций, 100 ревизий на сервер, 100 отчётов на ревизию, последние 10000 событий аудита. Это начальные ограничения, не compliance-архив.
+
+## Ограничения и следующий этап
+
+- **Нет применения конфигурации**, validate/reload/rollback, observed state и end-to-end backup. Нужен выпущенный Backrest с нужным контрактом либо отдельное согласование смены архитектуры. Наличие реализации в main не считается поддержкой релиза.
+- Чтение операций реализовано по protobuf/API исходников `v1.14.1` и проверено fixture/integration тестами с тестовым HTTP API. Реальный бинарь Backrest и S3 backup в этой среде не тестировались.
+- Агент восстанавливает только последние 1000 операций API. Длительный разрыв связи может дать пробелы; durable spool/полная пагинация истории нужны до production.
+- Нет интеграции с конкретным secret manager. Файлы секретов должны заранее доставляться на ВМ. Их формат для будущего external-config драйвера ещё не подтверждён релизом.
+- Нет Docker-драйвера для хостов, Backrest installation/upgrade роли, proxy UI, удалённого shell, hooks или удаления ресурсов через UI.
+- PostgreSQL пока хранит транзакционный JSONB snapshot с блокировкой одной строки. Подходит для прототипа небольшого парка; до большого rollout нужны нормализованные таблицы, индексы, миграции, пагинация, метрики и лимиты нагрузки. Аудит ограничен и не является независимым неизменяемым журналом.
+- Нет CI против реального Backrest и интеграционного теста с настоящим Authentik. Проверенные автоматические тесты и фактическое окружение указаны в `docs/verification.md`.

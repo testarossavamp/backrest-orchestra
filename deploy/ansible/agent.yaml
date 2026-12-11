@@ -1,0 +1,95 @@
+---
+- name: Install Orchestra agent on existing Backrest hosts
+  hosts: backrest
+  become: true
+  vars:
+    orchestra_binary: ../../bin/orchestra-agent-linux-amd64
+    orchestra_state_dir: /var/lib/backrest-orchestra
+    orchestra_backrest_binary: /usr/local/bin/backrest
+    orchestra_backrest_url: http://127.0.0.1:9898
+    orchestra_backrest_username: ''
+    orchestra_backrest_password_file: ''
+  tasks:
+    - name: Validate per-host identity and scoped bootstrap
+      ansible.builtin.assert:
+        that:
+          - orchestra_external_id is defined
+          - orchestra_portal_url is defined
+          - orchestra_bootstrap_token is defined
+          - orchestra_portal_url is match('^https://')
+      no_log: true
+    - name: Create agent account
+      ansible.builtin.user:
+        name: orchestra
+        system: true
+        create_home: false
+        shell: /usr/sbin/nologin
+    - name: Create configuration directory
+      ansible.builtin.file:
+        path: /etc/backrest-orchestra
+        state: directory
+        owner: root
+        group: orchestra
+        mode: '0750'
+    - name: Create state directory
+      ansible.builtin.file:
+        path: '{{ orchestra_state_dir }}'
+        state: directory
+        owner: orchestra
+        group: orchestra
+        mode: '0700'
+    - name: Install agent binary
+      ansible.builtin.copy:
+        src: '{{ orchestra_binary }}'
+        dest: /usr/local/bin/orchestra-agent
+        owner: root
+        group: root
+        mode: '0755'
+      notify: Restart agent
+    - name: Write scoped bootstrap token
+      ansible.builtin.copy:
+        content: '{{ orchestra_bootstrap_token }}'
+        dest: /etc/backrest-orchestra/bootstrap-token
+        owner: root
+        group: orchestra
+        mode: '0640'
+      no_log: true
+    - name: Configure agent
+      ansible.builtin.copy:
+        content: >-
+          {{ {
+            'portal_url': orchestra_portal_url,
+            'external_id': orchestra_external_id,
+            'name': inventory_hostname,
+            'state_dir': orchestra_state_dir,
+            'bootstrap_file': '/etc/backrest-orchestra/bootstrap-token',
+            'ca_file': orchestra_ca_file | default(''),
+            'backrest_binary': orchestra_backrest_binary,
+            'backrest_url': orchestra_backrest_url,
+            'backrest_username': orchestra_backrest_username,
+            'backrest_password_file': orchestra_backrest_password_file,
+            'poll_seconds': 45
+          } | to_nice_json }}
+        dest: /etc/backrest-orchestra/agent.json
+        owner: root
+        group: orchestra
+        mode: '0640'
+      notify: Restart agent
+    - name: Install systemd unit
+      ansible.builtin.template:
+        src: orchestra-agent.service.j2
+        dest: /etc/systemd/system/orchestra-agent.service
+        mode: '0644'
+      notify: Restart agent
+    - name: Enable agent
+      ansible.builtin.systemd:
+        name: orchestra-agent
+        enabled: true
+        state: started
+        daemon_reload: true
+  handlers:
+    - name: Restart agent
+      ansible.builtin.systemd:
+        name: orchestra-agent
+        state: restarted
+        daemon_reload: true

@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:17.7-alpine
+    environment:
+      POSTGRES_DB: orchestra
+      POSTGRES_USER: orchestra
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U orchestra -d orchestra]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+  portal:
+    build: .
+    ports:
+      - 127.0.0.1:8080:8080
+    environment:
+      LISTEN_ADDR: 0.0.0.0:8080
+      PUBLIC_URL: ${PUBLIC_URL:?set HTTPS PUBLIC_URL}
+      DATABASE_URL: postgres://orchestra:${POSTGRES_PASSWORD}@postgres:5432/orchestra?sslmode=disable
+      OIDC_ISSUER: ${OIDC_ISSUER:?set OIDC_ISSUER}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:?set OIDC_CLIENT_ID}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?set OIDC_CLIENT_SECRET}
+      SESSION_KEY: ${SESSION_KEY:?set SESSION_KEY}
+      OIDC_EDITOR_GROUP: ${OIDC_EDITOR_GROUP:-backrest-editors}
+      OIDC_VIEWER_GROUP: ${OIDC_VIEWER_GROUP:-backrest-viewers}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: unless-stopped
+volumes:
+  postgres: {}

@@ -1,0 +1,27 @@
+[Unit]
+Description=Backrest Orchestra pull agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=orchestra
+Group=orchestra
+ExecStart=/usr/local/bin/orchestra-agent --config /etc/backrest-orchestra/agent.json
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths={{ orchestra_state_dir }}
+
+[Install]
+WantedBy=multi-user.target
