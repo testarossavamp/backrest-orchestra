@@ -20,7 +20,10 @@ import (
 
 const SupportedReadVersion = "1.14.1"
 
-var ErrApplyUnsupported = errors.New("Backrest v1.14.1 has no external-config, validate-config or SIGHUP reload; configuration unchanged")
+// Read compatibility is independent of configuration-apply capability.
+func supportsRead(version string) bool { return version == "1.14.1" || version == "1.15.1" }
+
+var ErrApplyUnsupported = errors.New("configuration apply is not implemented for this Backrest version; configuration unchanged")
 
 type Client struct {
 	URL, Username, Password, Version string
@@ -50,7 +53,7 @@ func New(raw, user, password, version string) (*Client, error) {
 	return &Client{URL: strings.TrimRight(raw, "/"), Username: user, Password: password, Version: version, HTTP: &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 func (c *Client) Apply(context.Context, model.Desired) error {
-	if c.Version != SupportedReadVersion {
+	if !supportsRead(c.Version) {
 		return fmt.Errorf("unverified Backrest version %q; configuration unchanged", c.Version)
 	}
 	return ErrApplyUnsupported
@@ -79,7 +82,7 @@ func (c *Client) rpc(ctx context.Context, method string, body any, out any) erro
 	return json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(out)
 }
 func (c *Client) Operations(ctx context.Context) ([]model.Operation, error) {
-	if c.Version != SupportedReadVersion {
+	if !supportsRead(c.Version) {
 		return nil, fmt.Errorf("unverified Backrest version %q", c.Version)
 	}
 	var wire struct {
@@ -94,7 +97,7 @@ func (c *Client) Operations(ctx context.Context) ([]model.Operation, error) {
 			} `json:"operationBackup"`
 		} `json:"operations"`
 	}
-	if e := c.rpc(ctx, "GetOperations", map[string]any{"lastN": "1000"}, &wire); e != nil {
+	if e := c.rpc(ctx, "GetOperations", map[string]any{"selector": map[string]any{}, "lastN": "1000"}, &wire); e != nil {
 		return nil, e
 	}
 	out := []model.Operation{}

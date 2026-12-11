@@ -3,3 +3,6 @@
 bin
 state
 *.local.json
+certs
+*.pem
+*.key

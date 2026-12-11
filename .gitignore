@@ -2,3 +2,6 @@
 .env
 *.local.json
 /state/
+/certs/
+*.pem
+*.key

@@ -36,7 +36,7 @@ func TestAgentEnrollReportAndPortalOutage(t *testing.T) {
 	defer backrestAPI.Close()
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "backrest")
-	os.WriteFile(binary, []byte("#!/bin/sh\necho 'backrest version: 1.14.1, commit: test'\n"), 0700)
+	os.WriteFile(binary, []byte("#!/bin/sh\necho 'backrest version: 1.15.1, commit: test'\n"), 0700)
 	tokenFile := filepath.Join(dir, "bootstrap")
 	os.WriteFile(tokenFile, []byte(bootstrap), 0600)
 	existing := filepath.Join(dir, "backrest-config.json")
